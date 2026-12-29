@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Moje Hry</title>
+    <style>
+        body {
+            background-color: #12141d;
+            color: white;
+            font-family: Arial, sans-serif;
+            margin: 0;
+            padding: 20px;
+            text-align: center;
+        }
+        h1 {
+            color: #ff4757;
+            margin-bottom: 30px;
+        }
+        /* Mřížka s klikacími obrázky */
+        .mrizka {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+            gap: 20px;
+            max-width: 1200px;
+            margin: 0 auto;
+        }
+        .hra-odkaz {
+            display: block;
+            border-radius: 12px;
+            overflow: hidden;
+            transition: transform 0.2s;
+            background: #1e2130;
+        }
+        .hra-odkaz:hover {
+            transform: scale(1.05);
+        }
+        .hra-odkaz img {
+            width: 100%;
+            height: 160px;
+            object-fit: cover;
+            display: block;
+        }
+        /* Okno se hrou */
+        .okno {
+            display: none;
+            position: fixed;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0, 0, 0, 0.9);
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            z-index: 100;
+        }
+        .zavrit {
+            background: #ff4757;
+            color: white;
+            border: none;
+            padding: 10px 20px;
+            font-size: 16px;
+            border-radius: 8px;
+            cursor: pointer;
+            margin-bottom: 10px;
+            font-weight: bold;
+        }
+        iframe {
+            width: 90%;
+            max-width: 1000px;
+            height: 80vh;
+            border: none;
+            border-radius: 10px;
+            background: black;
+        }
+    </style>
+</head>
+<body>
+
+    <h1>🎮 Moje Hry</h1>
+
+    <div class="mrizka">
+        <!-- TADY PŘIDÁVEJ NOVÉ HRY (jen zkopíruj jeden řádek a změň cesty) -->
+
+        <a href="#" class="hra-odkaz" onclick="spustit('hry/hra1.html'); return false;">
+            <img src="obrazky/hra1.jpg" alt="Hra 1">
+        </a>
+
+        <a href="#" class="hra-odkaz" onclick="spustit('hry/hra2.html'); return false;">
+            <img src="obrazky/hra2.jpg" alt="Hra 2">
+        </a>
+
+        <!-- KONEC SEZNAMU HER -->
+    </div>
+
+    <!-- Vyskakovací okno se hrou -->
+    <div class="okno" id="herniOkno">
+        <button class="zavrit" onclick="zavrit()">Zavřít hru ✖</button>
+        <iframe id="platnoHry" src=""></iframe>
+    </div>
+
+    <script>
+        function spustit(cestaKeHre) {
+            const okno = document.getElementById('herniOkno');
+            const platno = document.getElementById('platnoHry');
+            platno.src = cestaKeHre;
+            okno.style.display = 'flex';
+            platno.focus();
+        }
+        function zavrit() {
+            document.getElementById('herniOkno').style.display = 'none';
+            document.getElementById('platnoHry').src = '';
+        }
+    </script>
+
+</body>
+</html>

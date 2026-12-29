@@ -1,0 +1,704 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gravity Sling</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#0a0f24;color:#dce6ff;font:14px "Trebuchet MS",sans-serif}
+body{display:flex;flex-direction:column}
+nav{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 12px;border-bottom:1px solid #26325c}
+button,select{font:inherit;color:inherit;background:#17214a;border:1px solid #3b4b86;border-radius:4px;padding:4px 10px;cursor:pointer}
+button.on{background:#ffcf6b;color:#141a33}
+#info{margin-left:auto;font-size:15px}
+#tools{display:none}
+main{flex:1;min-height:0}
+canvas{width:100%;height:100%;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<nav>
+  <select id="mode"><option value="camp">Campaign</option><option value="endless">Endless</option><option value="box">Sandbox</option></select>
+  <select id="level"></select>
+  <button id="restart">Restart (R)</button>
+  <button id="mute">Sound on</button>
+  <span id="info"></span>
+</nav>
+<nav id="tools"></nav>
+<main><canvas id="c"></canvas></main>
+<script>
+"use strict";
+const CONFIG={
+  W:1280,H:720,DT:1/120,
+  G:1,massUnit:1e6,minDist:20,
+  powerPerPx:2.4,maxSpeed:520,       // launch
+  burnPerPx:1.2,burnMax:180,         // mid-flight impulse
+  slowMo:0.2,atmosphere:26,drag:0.35,
+  moonPeriod:8,pulseAmp:0.5,pulsePeriod:4,
+  previewSteps:150,previewStride:2,  // physics steps per preview dot = stride
+  probeR:6,wormR:26,starR:20,maxFlight:30,margin:350,lives:3,
+  start:[110,360],
+  party:{build:45,play:30,standings:10,grace:3,timeout:15,maxPlayers:8,  // seconds
+         rounds:3,maxRounds:15,timerMin:15,timerMax:180,timerStep:15,
+         solveShots:400,solveSteps:300,solveStride:4,  // stride = physics ticks per solver step
+         finish:200,speedBonus:800,star:150,creator:300},                // points
+  colors:{planets:["#5fb3d9","#e08a5b","#8fcf8a","#b791e8","#e0c46a"],trail:"255,190,90",preview:"#9ff3ff",star:"#ffcf6b",worm:"#7cf5e0"}
+};
+// Body: [x, y, radius, mass, type(0 planet,1 black hole,2 pulsar), orbitRadius, orbitPhase]
+// For moons x,y is the orbit centre. Level: [burns, bodies, seed, hint]
+const LEVELS=[
+ [0,[[640,470,60,5]],1,"Drag anywhere, pull back, release."],
+ [0,[[620,360,75,7]],4,"Bend around the planet."],
+ [0,[[520,230,55,4],[800,500,60,5]],7,"Two wells, one S-curve."],
+ [1,[[640,360,85,9]],3,"Drag again mid-flight to burn."],
+ [1,[[470,360,50,4],[850,360,50,4]],12,"Try a figure eight."],
+ [1,[[560,520,70,6],[760,180,70,6]],9,"Skimming atmosphere slows you."],
+ [1,[[660,360,55,6],[660,360,18,.6,0,150,0]],5,"The moon moves. Time your launch."],
+ [1,[[500,200,45,3],[700,400,65,6],[1000,220,45,3]],21,""],
+ [1,[[480,360,45,3],[850,360,55,5],[850,360,16,.5,0,130,3]],15,""],
+ [2,[[450,520,55,4],[640,230,55,4],[880,480,55,4]],31,""],
+ [1,[[680,360,22,9,1]],8,"Black hole. Don't touch the dark."],
+ [2,[[540,220,20,7,1],[850,500,60,5]],17,""],
+ [2,[[660,360,20,7,2]],11,"Pulsars breathe: gravity rises and falls."],
+ [2,[[520,500,20,6,2],[850,250,55,5],[850,250,15,.5,0,120,1]],27,""],
+ [2,[[450,200,20,6,1],[700,520,20,6,1],[980,250,45,3]],41,""],
+ [2,[[640,360,24,9,1],[640,360,18,.6,0,200,0],[640,360,18,.6,0,200,3.14],[1000,560,50,4]],55,"Final approach."]
+];
+const C=CONFIG,TAU=Math.PI*2,$=id=>document.getElementById(id);
+const cv=$("c"),ctx=cv.getContext("2d");
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const rng=a=>()=>{a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296};
+
+/* ---------- save ---------- */
+let save={unlocked:0,stars:[],best:0,box:null};
+try{Object.assign(save,JSON.parse(localStorage.getItem("gravsling")))}catch(e){}
+const persist=()=>{if(window.PARTY&&PARTY.home)return;try{localStorage.setItem("gravsling",JSON.stringify(save))}catch(e){}};
+
+/* ---------- sound ---------- */
+let ac,hum,muted=false;
+function audio(){
+  if(!ac){try{ac=new AudioContext()}catch(e){return}}
+  if(ac.state==="suspended")ac.resume();
+}
+function tone(f,to,dur,type="sine",vol=.12,delay=0){
+  if(!ac||muted)return;
+  const o=ac.createOscillator(),g=ac.createGain(),t=ac.currentTime+delay;
+  o.type=type;o.frequency.setValueAtTime(f,t);o.frequency.exponentialRampToValueAtTime(to,t+dur);
+  g.gain.setValueAtTime(vol,t);g.gain.exponentialRampToValueAtTime(.001,t+dur);
+  o.connect(g).connect(ac.destination);o.start(t);o.stop(t+dur);
+}
+function whoosh(){
+  if(!ac||muted)return;
+  const n=ac.sampleRate*.5,b=ac.createBuffer(1,n,ac.sampleRate),d=b.getChannelData(0);
+  for(let i=0;i<n;i++)d[i]=(Math.random()*2-1)*(1-i/n);
+  const s=ac.createBufferSource(),f=ac.createBiquadFilter(),g=ac.createGain();
+  s.buffer=b;f.type="lowpass";f.frequency.value=900;g.gain.value=.3;
+  s.connect(f).connect(g).connect(ac.destination);s.start();
+}
+function setHum(p){
+  if(p===null||muted){if(hum){hum.o.stop();hum=null}return}
+  if(!ac)return;
+  if(!hum){const o=ac.createOscillator(),g=ac.createGain();o.type="triangle";g.gain.value=.05;o.connect(g).connect(ac.destination);o.start();hum={o}}
+  hum.o.frequency.value=60+p*180;
+}
+
+/* ---------- physics (shared by flight, preview and level generator) ---------- */
+function pos(b,t){
+  if(!b[5])return[b[0],b[1]];
+  const a=b[6]+t*TAU/C.moonPeriod;
+  return[b[0]+Math.cos(a)*b[5],b[1]+Math.sin(a)*b[5]];
+}
+// Advances s by one fixed step; returns true on impact.
+function step(s,k,bodies){
+  const t=k*C.DT;
+  for(const b of bodies){
+    const[x,y]=pos(b,t),dx=x-s.x,dy=y-s.y,d=Math.hypot(dx,dy);
+    if(d<b[2]+C.probeR)return true;
+    const m=b[3]*(b[4]===2?1+C.pulseAmp*Math.sin(t*TAU/C.pulsePeriod):1);
+    const a=C.G*m*C.massUnit/Math.max(d*d,C.minDist**2)*C.DT;
+    s.vx+=dx/d*a;s.vy+=dy/d*a;
+    if(!b[4]&&d<b[2]+C.atmosphere){const f=1-C.drag*C.DT;s.vx*=f;s.vy*=f}
+  }
+  s.x+=s.vx*C.DT;s.y+=s.vy*C.DT;
+  return false;
+}
+// Finds a surviving shot and lays the wormhole and stars along it, so every system is solvable.
+function solve(bodies,seed){
+  const R=rng(seed);let best=null,score=-1,found=0;
+  for(let i=0;i<500&&found<30;i++){
+    const a=(R()-.5)*2.2,v=220+R()*260,path=[];
+    const s={x:C.start[0],y:C.start[1],vx:Math.cos(a)*v,vy:Math.sin(a)*v};
+    let turn=0,h=a,end=-1;
+    for(let k=0;k<1100;k++){
+      if(step(s,k,bodies)||s.x<30||s.x>C.W-30||s.y<30||s.y>C.H-30)break;
+      const n=Math.atan2(s.vy,s.vx);turn+=Math.abs(Math.atan2(Math.sin(n-h),Math.cos(n-h)));h=n;
+      path.push([s.x,s.y]);
+      if(k%5===0&&s.x>450&&Math.hypot(s.x-C.start[0],s.y-C.start[1])>550&&bodies.every(b=>{const p=pos(b,k*C.DT);return Math.hypot(s.x-p[0],s.y-p[1])>b[2]+50}))end=k;
+    }
+    if(end<0)continue;
+    found++;
+    const sc=Math.min(turn,5)+end/600;
+    if(sc>score){score=sc;best={worm:path[end],stars:[.3,.55,.78].map(f=>path[end*f|0])}}
+  }
+  return best;
+}
+function randomSystem(n){
+  for(;;){
+    const seed=Math.random()*1e9|0,R=rng(seed),bodies=[],want=Math.min(1+(n/2|0),4);
+    for(let i=0;i<60&&bodies.length<want;i++){
+      const x=360+R()*680,y=130+R()*460,hole=n>3&&R()<.2,r=hole?20:38+R()*35;
+      if(bodies.every(b=>Math.hypot(b[0]-x,b[1]-y)>b[2]+r+110))bodies.push(hole?[x,y,r,7,R()<.5?1:2]:[x,y,r,r*r/800,0]);
+    }
+    if(n>2&&!bodies[0][4]&&R()<.5){const b=bodies[0];bodies.push([b[0],b[1],15,.5,0,b[2]+65,R()*TAU])}
+    const sol=solve(bodies,seed);
+    if(sol)return{bodies,sol};
+  }
+}
+
+/* ---------- game state ---------- */
+const G={mode:"camp",idx:0,streak:0,lives:C.lives,tool:"planet",sel:null,edit:false};
+let bodies=[],worm=null,stars=[],probe,state,tick=0,flight=0,burns=0,maxBurns=0,trail=[],sparks=[],msg="",wait=0,drag=null,endlessSys;
+if(!save.box)save.box={bodies:[[640,460,60,5,0]],worm:[1100,300],stars:[[500,250]]};
+
+function reset(){
+  probe={x:C.start[0],y:C.start[1],vx:0,vy:0};
+  state=G.edit?"edit":"aim";tick=flight=0;burns=maxBurns;trail=[];sparks=[];drag=null;setHum(null);
+  stars.forEach(s=>s.got=false);hud();
+}
+function load(){
+  const put=(w,st)=>{worm=w;stars=st.map(p=>({x:p[0],y:p[1]}))};
+  msg="";G.sel=null;
+  if(G.mode==="camp"){
+    const[b,list,seed,hint]=LEVELS[G.idx];
+    bodies=list.map(a=>a.slice());maxBurns=b;msg=hint;
+    let sol=null;for(let i=0;!sol&&i<8;i++)sol=solve(bodies,seed+i*97);
+    sol=sol||{worm:[1150,360],stars:[]};put(sol.worm,sol.stars);
+  }else if(G.mode==="endless"){
+    endlessSys=randomSystem(G.streak);bodies=endlessSys.bodies;maxBurns=2;put(endlessSys.sol.worm,endlessSys.sol.stars);
+  }else{
+    bodies=save.box.bodies;maxBurns=2;put(save.box.worm,save.box.stars);
+  }
+  reset();
+}
+function hud(){
+  const got=stars.filter(s=>s.got).length,total=save.stars.reduce((a,b)=>a+(b||0),0);
+  $("info").textContent=`Burns ${burns}/${maxBurns}   Stars ${got}/${stars.length}   `+
+    (G.mode==="camp"?`Total ${total}/${LEVELS.length*3}`:G.mode==="endless"?`Probes ${G.lives}   Streak ${G.streak}   Best ${save.best}`:G.edit?"Editing":"Test flight");
+  const sel=$("level");sel.style.display=G.mode==="camp"?"":"none";
+  sel.innerHTML=LEVELS.map((l,i)=>`<option value="${i}" ${i>save.unlocked?"disabled":""}>Level ${i+1} ${"★".repeat(save.stars[i]||0)}</option>`).join("");
+  sel.value=G.idx;
+  $("tools").style.display=G.mode==="box"?"flex":"none";
+  for(const b of $("tools").children)b.classList.toggle("on",b.dataset.t===G.tool);
+}
+
+/* ---------- update ---------- */
+function finish(win){
+  setHum(null);drag=null;wait=.8;
+  if(win){
+    state="won";tone(200,1400,.9,"sawtooth",.1);
+    const got=stars.filter(s=>s.got).length;
+    if(G.mode==="camp"){
+      save.stars[G.idx]=Math.max(save.stars[G.idx]||0,got);
+      save.unlocked=Math.max(save.unlocked,Math.min(G.idx+1,LEVELS.length-1));
+    }else if(G.mode==="endless"){
+      G.streak++;if(G.streak%3===0)G.lives++;save.best=Math.max(save.best,G.streak);
+    }
+    persist();msg=`Wormhole reached with ${got} stars. Click to continue.`;
+  }else{
+    state="dead";tone(110,35,.45,"sine",.35);
+    for(let i=0;i<30;i++)sparks.push({x:probe.x,y:probe.y,vx:Math.random()*200-100,vy:Math.random()*200-100,life:1});
+    if(G.mode==="endless"&&--G.lives<=0){state="over";msg=`Out of probes. Streak ${G.streak}. Click for a new run.`}
+    else msg="Probe lost. Click to retry.";
+  }
+  hud();
+}
+let acc=0;
+function update(dt){
+  wait-=dt;
+  for(const p of sparks){p.x+=p.vx*dt;p.y+=p.vy*dt;p.life-=dt*1.5}
+  sparks=sparks.filter(p=>p.life>0);
+  acc+=dt*(state==="fly"&&drag?C.slowMo:1);
+  while(acc>=C.DT){
+    acc-=C.DT;
+    if(state==="fly"){
+      const hit=step(probe,tick,bodies);
+      flight+=C.DT;
+      for(const s of stars)if(!s.got&&Math.hypot(s.x-probe.x,s.y-probe.y)<C.starR){s.got=true;tone(880,880,.3);tone(1320,1320,.4,"sine",.1,.08);hud()}
+      if(tick%3===0){trail.push([probe.x,probe.y]);if(trail.length>90)trail.shift()}
+      const m=C.margin;
+      if(worm&&Math.hypot(worm[0]-probe.x,worm[1]-probe.y)<C.wormR)finish(true);
+      else if(hit||flight>C.maxFlight||probe.x<-m||probe.x>C.W+m||probe.y<-m||probe.y>C.H+m)finish(false);
+    }
+    tick++;
+  }
+}
+
+/* ---------- render ---------- */
+const sky=Array.from({length:220},(_,i)=>{const R=rng(i+9);return[R()*C.W,R()*C.H,R()*1.4+.3,R()*TAU]});
+function dot(x,y,r,fill){ctx.fillStyle=fill;ctx.beginPath();ctx.arc(x,y,r,0,TAU);ctx.fill()}
+function ring(x,y,r,col,w=1,a=0,b=TAU){ctx.strokeStyle=col;ctx.lineWidth=w;ctx.beginPath();ctx.arc(x,y,r,a,b);ctx.stroke()}
+function glow(x,y,r0,r1,col){const g=ctx.createRadialGradient(x,y,r0,x,y,r1);g.addColorStop(0,col);g.addColorStop(1,"transparent");dot(x,y,r1,g)}
+function star(x,y,r,col){
+  ctx.fillStyle=col;ctx.beginPath();
+  for(let i=0;i<10;i++){const a=i*TAU/10-TAU/4,q=i%2?r*.45:r;ctx.lineTo(x+Math.cos(a)*q,y+Math.sin(a)*q)}
+  ctx.fill();
+}
+function launchVel(){
+  let vx=(drag.sx-drag.x),vy=(drag.sy-drag.y);
+  const len=Math.hypot(vx,vy),fly=state==="fly",v=Math.min(len*(fly?C.burnPerPx:C.powerPerPx),fly?C.burnMax:C.maxSpeed);
+  return len<12?null:[vx/len*v,vy/len*v,v/(fly?C.burnMax:C.maxSpeed)];
+}
+function render(ctx){
+  const t=tick*C.DT,now=performance.now()/1000;
+  ctx.fillStyle="#0a0f24";ctx.fillRect(0,0,C.W,C.H);
+  for(const s of sky){ctx.globalAlpha=.45+.4*Math.sin(now*1.5+s[3]);dot(s[0],s[1],s[2],"#cdd9ff")}
+  ctx.globalAlpha=1;
+  bodies.forEach((b,i)=>{
+    const[x,y]=pos(b,t),r=b[2];
+    if(b[5])ring(b[0],b[1],b[5],"#6b7cc055");
+    if(b[4]){
+      const p=b[4]===2?1+.3*Math.sin(t*TAU/C.pulsePeriod):1;
+      glow(x,y,r,r*4*p,b[4]===2?"#7ab8ffaa":"#ff8a4caa");
+      dot(x,y,r,"#000");ring(x,y,r+4,"#ffd9a0",3);ring(x,y,r+12,b[4]===2?"#9fd0ff":"#ff9d5c",2,now*2,now*2+4);
+    }else{
+      const col=C.colors.planets[i%5];
+      glow(x,y,r,r+C.atmosphere,col+"77");ring(x,y,r+C.atmosphere,col+"44");
+      const g=ctx.createRadialGradient(x-r*.4,y-r*.4,r*.1,x,y,r*1.15);
+      g.addColorStop(0,"#fff");g.addColorStop(.25,col);g.addColorStop(1,"#111638");dot(x,y,r,g);
+    }
+    if(b===G.sel&&G.edit)ring(x,y,r+8,"#fff",2);
+  });
+  if(worm){
+    const[x,y]=worm;glow(x,y,4,55,C.colors.worm+"99");
+    for(let i=0;i<4;i++)ring(x,y,8+i*6,C.colors.worm,2,now*(4-i*.6)+i,now*(4-i*.6)+i+3.6);
+  }
+  for(const s of stars)if(!s.got){glow(s.x,s.y,2,24,"#ffcf6b66");star(s.x,s.y,11+Math.sin(now*3+s.x),C.colors.star)}
+  for(let i=1;i<trail.length;i++){
+    ctx.strokeStyle=`rgba(${C.colors.trail},${i/trail.length})`;ctx.lineWidth=4*i/trail.length;
+    ctx.beginPath();ctx.moveTo(...trail[i-1]);ctx.lineTo(...trail[i]);ctx.stroke();
+  }
+  const v=drag&&launchVel();
+  if(v){
+    const fly=state==="fly",s={x:probe.x,y:probe.y,vx:v[0]+(fly?probe.vx:0),vy:v[1]+(fly?probe.vy:0)};
+    let k=tick;
+    preview:for(let i=0;i<C.previewSteps;i++){
+      for(let j=0;j<C.previewStride;j++)if(step(s,k++,bodies))break preview;
+      if(i%3===0){ctx.globalAlpha=1-i/C.previewSteps*.8;glow(s.x,s.y,0,7,"#9ff3ff55");dot(s.x,s.y,2.2,C.colors.preview)}
+    }
+    ctx.globalAlpha=1;
+    ctx.strokeStyle="#ffcf6b";ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(probe.x,probe.y);ctx.lineTo(probe.x-v[0]/v[2]*v[2]*.2,probe.y-v[1]*.2);ctx.stroke();
+  }
+  if(state==="aim"||state==="fly"||state==="edit"){
+    ctx.save();ctx.translate(probe.x,probe.y);
+    ctx.rotate(state==="fly"?Math.atan2(probe.vy,probe.vx):v?Math.atan2(v[1],v[0]):0);
+    if(state==="fly"){ctx.fillStyle="#ff9d3c";ctx.beginPath();ctx.moveTo(-8,-3);ctx.lineTo(-17-Math.random()*8,0);ctx.lineTo(-8,3);ctx.fill()}
+    ctx.fillStyle="#4d78d6";ctx.fillRect(-4,-13,6,8);ctx.fillRect(-4,5,6,8);
+    ctx.fillStyle="#aeb9d8";ctx.fillRect(-2,-6,2,12);
+    ctx.fillStyle="#eef2ff";ctx.fillRect(-8,-5,13,10);
+    ctx.fillStyle="#ffcf6b";ctx.beginPath();ctx.moveTo(5,-5);ctx.lineTo(12,0);ctx.lineTo(5,5);ctx.fill();
+    ctx.restore();
+  }
+  for(const p of sparks){ctx.globalAlpha=p.life;dot(p.x,p.y,2.5,"#ffb066")}
+  ctx.globalAlpha=1;ctx.fillStyle="#dce6ff";ctx.textAlign="center";ctx.font="22px Trebuchet MS";
+  if(msg&&state!=="fly")ctx.fillText(msg,C.W/2,C.H-24);
+}
+
+/* ---------- input ---------- */
+let view={s:1,x:0,y:0};
+function resize(){
+  const w=cv.clientWidth,h=cv.clientHeight,d=devicePixelRatio||1,s=Math.min(w/C.W,h/C.H);
+  cv.width=w*d;cv.height=h*d;view={s,x:(w-C.W*s)/2,y:(h-C.H*s)/2,d};
+}
+const world=e=>{const r=cv.getBoundingClientRect();return[(e.clientX-r.left-view.x)/view.s,(e.clientY-r.top-view.y)/view.s]};
+let held=null;
+function edit(x,y){
+  const box=save.box,t=G.tool,near=(p,r)=>Math.hypot(p[0]-x,p[1]-y)<r;
+  const hit=box.bodies.find(b=>near(pos(b,0),b[2]+8)),si=box.stars.findIndex(p=>near(p,20));
+  G.sel=null;
+  if(t==="start"){C.start.splice(0,2,x,y);if(window.PARTY)PARTY.placed=true;reset();return}
+  if(t==="erase"){
+    if(hit)box.bodies.splice(box.bodies.indexOf(hit),1);
+    else if(si>=0)box.stars.splice(si,1);
+  }else if(hit){G.sel=hit;held=hit}
+  else if(t==="worm")box.worm=[x,y];
+  else if(t==="star"){if(box.stars.length<3)box.stars.push([x,y])}
+  else if(!near(C.start,90)){
+    G.sel=t==="hole"?[x,y,22,8,1]:t==="pulsar"?[x,y,20,7,2]:t==="moon"?[x,y,16,.6,0,110,0]:[x,y,55,4,0];
+    box.bodies.push(G.sel);
+  }
+  persist();load();G.sel=box.bodies.find((b,i)=>hit?b===hit:t!=="erase"&&near([b[0],b[1]],1))||null;
+}
+cv.onpointerdown=e=>{
+  audio();const[x,y]=world(e);cv.setPointerCapture(e.pointerId);
+  if(state==="edit")return edit(x,y);
+  if(state==="won"||state==="dead"||state==="over"){
+    if(wait>0)return;
+    if(state==="dead")return reset();
+    if(state==="over"){G.streak=0;G.lives=C.lives}
+    else if(G.mode==="camp")G.idx=(G.idx+1)%LEVELS.length;
+    else if(G.mode==="box")return reset();
+    return load();
+  }
+  if(state==="aim"||burns>0)drag={sx:x,sy:y,x,y};
+};
+cv.onpointermove=e=>{
+  const[x,y]=world(e);
+  if(held){held[0]=x;held[1]=y}
+  if(drag){drag.x=x;drag.y=y;const v=launchVel();setHum(v?v[2]:0)}
+};
+cv.onpointerup=()=>{
+  if(held){held=null;persist()}
+  if(!drag)return;
+  const v=launchVel();setHum(null);
+  if(v){
+    if(state==="aim"){probe.vx=v[0];probe.vy=v[1];state="fly";msg=""}
+    else{probe.vx+=v[0];probe.vy+=v[1];burns--;hud()}
+    whoosh();
+  }
+  drag=null;
+};
+cv.onpointercancel=()=>{drag=held=null;setHum(null)};
+const restart=()=>{
+  if(window.PARTY&&PARTY.done)return;
+  if(state==="over"){G.streak=0;G.lives=C.lives;load();return}
+  if(G.mode==="endless"&&state==="fly"){finish(false);if(state==="over")return}
+  if(G.mode==="endless"&&state==="won")return load();
+  msg="";reset();
+};
+$("restart").onclick=restart;
+onkeydown=e=>{if(e.target.tagName!=="INPUT"&&e.key.toLowerCase()==="r")restart()};
+$("mute").onclick=e=>{muted=!muted;setHum(null);e.target.textContent=muted?"Sound off":"Sound on"};
+$("mode").onchange=e=>{G.mode=e.target.value;G.edit=G.mode==="box";G.streak=0;G.lives=C.lives;load();e.target.blur()};
+$("level").onchange=e=>{G.idx=+e.target.value;load();e.target.blur()};
+[["planet","Planet"],["moon","Moon"],["hole","Black hole"],["pulsar","Pulsar"],["star","Star"],["worm","Wormhole"],["erase","Erase"],
+ ["r-","Size −"],["r+","Size +"],["m-","Gravity −"],["m+","Gravity +"],["fly","Fly / edit"]].forEach(([t,label])=>{
+  const b=document.createElement("button");b.textContent=label;b.dataset.t=t;$("tools").append(b);
+  b.onclick=()=>{
+    if(t==="fly"){G.edit=!G.edit;msg="";reset()}
+    else if(t[1]==="-"||t[1]==="+"){
+      const s=G.sel,up=t[1]==="+";
+      if(s){if(t[0]==="r")s[2]=clamp(s[2]+(up?5:-5),10,120);else s[3]=clamp(s[3]*(up?1.2:1/1.2),.2,20);persist()}
+    }else{G.tool=t;hud()}
+  };
+});
+new ResizeObserver(resize).observe(cv);
+let last=performance.now();
+function frame(now){
+  update(Math.min((now-last)/1000,.05));last=now;
+  const d=view.d||1;
+  ctx.setTransform(1,0,0,1,0,0);ctx.fillStyle="#05081a";ctx.fillRect(0,0,cv.width,cv.height);
+  ctx.setTransform(view.s*d,0,0,view.s*d,view.x*d,view.y*d);
+  ctx.save();ctx.beginPath();ctx.rect(0,0,C.W,C.H);ctx.clip();render(ctx);ctx.restore();
+  requestAnimationFrame(frame);
+}
+G.idx=clamp(save.unlocked,0,LEVELS.length-1);
+load();resize();requestAnimationFrame(frame);
+</script>
+<style>
+#party{position:fixed;inset:0;display:none;place-items:center;background:#05081acc;z-index:5;overflow:auto}
+#card{width:min(440px,94vw);background:#121a3d;border:1px solid #3b4b86;border-radius:8px;padding:20px;display:grid;gap:10px}
+#card h2{margin:0;color:#ffcf6b}#card input{font:inherit;padding:8px;background:#0a0f24;color:#fff;border:1px solid #3b4b86}
+#pbar{display:none;justify-content:center;font-size:18px}#open{background:#ffcf6b;color:#141a33;font-weight:bold}
+</style>
+<div id="party"><div id="card"></div></div>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+"use strict";
+var PARTY=null;
+const P=CONFIG.party,overlay=$("party"),card=$("card"),pbar=document.createElement("nav"),openBtn=document.createElement("button");
+pbar.id="pbar";document.querySelector("main").before(pbar);
+openBtn.id="open";openBtn.textContent="Online Party (Gartic Mode)";document.querySelector("nav").prepend(openBtn);
+const startBtn=document.createElement("button");startBtn.textContent="Probe start";startBtn.dataset.t="start";startBtn.hidden=true;
+startBtn.onclick=()=>{G.tool="start";hud()};$("tools").prepend(startBtn);
+const DEFAULT_MAP={start:[110,360],bodies:[[640,470,60,5,0]],worm:[1150,330],stars:[[500,300],[700,300],[900,300]]};
+const esc=s=>String(s).replace(/[&<>"]/g,c=>"&#"+c.charCodeAt(0)+";");
+const show=html=>{overlay.style.display=html?"grid":"none";if(html)card.innerHTML=html};
+const on=(id,fn)=>{const e=$(id);if(e)e.onclick=fn};
+
+/* ----- menu and connection ----- */
+function menu(note=""){
+  show(`<h2>Gartic Space Party</h2><input id="nick" maxlength="14" placeholder="Nickname"><button id="host">Create Party</button>
+  <input id="code" maxlength="4" placeholder="Room code" style="text-transform:uppercase"><button id="join">Join Party</button><div id="status">${esc(note)}</div><button id="close">Back to game</button>`);
+  on("host",()=>connect(true));on("join",()=>connect(false));on("close",()=>leave());
+}
+function connect(isHost,tries=0){
+  const name=($("nick")?.value.trim()||PARTY?.name||"Pilot").slice(0,14);
+  const code=isHost?Array.from({length:4},()=>"ABCDEFGHJKLMNPQRSTUVWXYZ"[Math.random()*24|0]).join(""):$("code").value.trim().toUpperCase();
+  const status=t=>{const e=$("status");if(e)e.textContent=t};
+  if(!window.Peer)return status("PeerJS did not load. Check your internet connection and reload.");
+  if(!/^[A-Z]{4}$/.test(code))return status("Enter the 4-letter room code.");
+  teardown();status("Connecting...");
+  const opts={config:{iceServers:[{urls:"stun:stun.l.google.com:19302"}]}};
+  const peer=isHost?new Peer("spaceparty-"+code,opts):new Peer(opts);
+  const S=PARTY={isHost,code,name,peer,phase:"lobby",players:[],set:{rounds:P.rounds,perPlayer:false,build:P.build,play:P.play},round:0,done:false,end:0,seen:Date.now()};
+  if(!isHost)S.timeout=setTimeout(()=>fail("Could not connect. The room may not exist, or your network blocks peer-to-peer."),12000);
+  const fail=t=>{if(PARTY!==S)return;leave(true);menu(t)};
+  peer.on("error",e=>{
+    if(e.type==="unavailable-id"&&tries<5)return connect(true,tries+1);
+    if(S.phase==="lobby"||!S.isHost)fail(e.type==="peer-unavailable"?"Room not found.":"Connection error: "+e.type);
+  });
+  peer.on("disconnected",()=>{if(!peer.destroyed)peer.reconnect()});
+  peer.on("open",()=>{
+    if(PARTY!==S)return;
+    if(isHost){if(S.players.length)return;S.me="host";S.players=[{id:"host",name,score:0}];lobby();return}
+    if(S.conn)return;
+    S.me=peer.id;S.conn=peer.connect("spaceparty-"+code,{reliable:true});
+    S.conn.on("open",()=>{clearTimeout(S.timeout);S.seen=Date.now();status("Connected!");S.conn.send({t:"hello",name})});
+    S.conn.on("data",d=>{if(PARTY===S){S.seen=Date.now();onClient(d)}});
+    S.conn.on("close",()=>fail("The host left the party."));
+  });
+  if(isHost)peer.on("connection",c=>{
+    c.on("data",d=>{if(PARTY===S)onHost(c.peer,d,c)});
+    c.on("close",()=>drop(c.peer));
+  });
+  S.timer=setInterval(heartbeat,250);
+}
+function teardown(){
+  if(!PARTY?.peer)return;
+  clearInterval(PARTY.timer);clearTimeout(PARTY.timeout);
+  const p=PARTY.peer;PARTY.peer=null;p.destroy();
+}
+
+/* ----- host ----- */
+const active=()=>PARTY.players.filter(p=>!p.gone);
+function broadcast(m){for(const p of active())if(p.conn?.open)p.conn.send(m);onClient(m)}
+function toHost(m){PARTY.isHost?onHost("host",m):PARTY.conn?.open&&PARTY.conn.send(m)}
+function roster(){broadcast({t:"LOBBY",players:PARTY.players.filter(p=>!p.gone).map(p=>({id:p.id,name:p.name}))});
+  sync();
+}
+function rules(){
+  const S=PARTY;if(!S.isHost)return S.rules;
+  return{...S.set,rounds:S.set.perPlayer?active().length:S.set.rounds};
+}
+const sync=()=>broadcast({t:"LOBBY_SETTINGS",rules:rules()});
+function onHost(id,d,c){
+  const S=PARTY;let p=S.players.find(q=>q.id===id);
+  if(d.t==="hello"&&!p){
+    if(S.phase!=="lobby"||active().length>=P.maxPlayers){c.send({t:"REJECT",why:S.phase!=="lobby"?"Match already started.":"Room is full."});return}
+    S.players.push({id,conn:c,name:String(d.name).slice(0,14),score:0,seen:Date.now()});roster();return;
+  }
+  if(!p||p.gone)return;
+  p.seen=Date.now();
+  if(d.round!==S.round)return;
+  if(d.t==="map"&&S.phase==="build")S.sub[id]=clean(d.map)||DEFAULT_MAP;
+  if(d.t==="result"&&S.phase==="play"&&!S.sub[id]){
+    const time=Math.min(S.times.play,Math.max(0,+d.res?.timeTaken||S.times.play));
+    S.sub[id]={completed:!!d.res?.completed,timeTaken:time,stars:clamp(d.res?.stars|0,0,3)};
+  }
+}
+function drop(id){
+  const S=PARTY,p=S?.players.find(q=>q.id===id);
+  if(!p||p.gone)return;
+  p.gone=true;p.conn?.close();
+  if(S.phase==="lobby"){S.players=active();roster()}
+}
+function startMatch(){
+  const S=PARTY,n=active().length;if(n<2)return;
+  S.total=S.set.perPlayer?n:S.set.rounds;S.times={build:S.set.build,play:S.set.play};S.round=0;S.players=active();S.players.forEach(p=>p.score=0);nextRound();
+}
+function nextRound(){
+  const S=PARTY;
+  if(S.round>=S.total||active().length<2)return broadcast({t:"PODIUM",board:board()});
+  S.round++;S.sub={};
+  broadcast({t:"START_BUILD",round:S.round,total:S.total,times:S.times});
+}
+function startPlay(){
+  const S=PARTY,a=active(),n=a.length;
+  if(n<2)return broadcast({t:"PODIUM",board:board()});
+  S.assign={};
+  a.forEach((p,i)=>{
+    let c=(i+S.round)%n;if(c===i)c=(c+1)%n;
+    S.assign[p.id]={by:a[c].id,name:a[c].name,map:S.sub[a[c].id]||DEFAULT_MAP};
+  });
+  S.sub={};broadcast({t:"START_PLAY",round:S.round,assign:S.assign});
+}
+const board=()=>PARTY.players.map(p=>({name:p.name+(p.gone?" (left)":""),score:p.score,gained:p.gained||0,note:p.note||""})).sort((a,b)=>b.score-a.score);
+function scoreRound(){
+  const S=PARTY;
+  for(const p of S.players){
+    const r=S.sub[p.id];p.gained=0;p.note="did not finish";
+    if(r?.completed){
+      p.gained=P.finish+Math.round(P.speedBonus*(1-r.timeTaken/S.times.play))+r.stars*P.star;
+      p.note=`${r.timeTaken.toFixed(1)}s, ${r.stars}★`;
+    }
+  }
+  for(const p of active()){
+    const rivals=active().filter(q=>S.assign[q.id]?.by===p.id);
+    if(rivals.length&&!rivals.some(q=>S.sub[q.id]?.completed)){p.gained+=P.creator;p.note+=", unbeaten map"}
+  }
+  S.players.forEach(p=>p.score+=p.gained);
+  broadcast({t:"SHOW_STANDINGS",round:S.round,board:board()});
+}
+function heartbeat(){
+  const S=PARTY,now=Date.now();if(!S)return;
+  const left=Math.max(0,Math.ceil((S.end-now)/1000)),playing=S.phase==="build"||S.phase==="play";
+  if(playing){
+    $("clock").textContent=`Round ${S.round} / ${S.total}: ${S.phase==="build"?"build a map":"beat "+S.by+"'s map"}, ${left}s${S.done?" (waiting for others)":""}`;
+    if(S.phase==="build"&&!S.done&&!held)badge();
+    if(now>=S.end&&!S.done)S.phase==="build"?submitMap():submitResult(false);
+  }
+  if(S.phase==="standings"&&$("count"))$("count").textContent=left;
+  if(now-(S.beat||0)>2000){
+    S.beat=now;
+    if(S.isHost){
+      for(const p of active())if(p.conn){if(now-p.seen>P.timeout*1000)drop(p.id);else if(p.conn.open)p.conn.send({t:"ping"})}
+    }else if(S.conn?.open){
+      S.conn.send({t:"ping"});
+      if(now-S.seen>P.timeout*1000){leave(true);menu("Lost connection to the host.");return}
+    }
+  }
+  if(!S.isHost)return;
+  if(playing&&(active().every(p=>S.sub[p.id])||now>S.end+P.grace*1000))S.phase==="build"?startPlay():scoreRound();
+  else if(S.phase==="standings"&&now>=S.end)nextRound();
+}
+
+/* ----- every player ----- */
+function clean(m){
+  try{
+    const num=(v,a,b)=>{if(!Number.isFinite(v))throw 0;return clamp(v,a,b)};
+    const pt=p=>[num(p[0],0,CONFIG.W),num(p[1],0,CONFIG.H)];
+    const out={start:pt(m.start),worm:pt(m.worm),stars:m.stars.slice(0,3).map(pt),
+      bodies:m.bodies.slice(0,12).map(b=>{const o=[...pt(b),num(b[2],10,120),num(b[3],.2,20),num(b[4],0,2)];if(b[5])o.push(num(b[5],0,300),num(b[6],-7,7));return o})};
+    const d=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
+    return d(out.start,out.worm)>80&&out.bodies.every(b=>d(out.start,pos(b,0))>b[2]+20)?out:null;
+  }catch(e){return null}
+}
+function useMap(map,editing){
+  save.box=JSON.parse(JSON.stringify(map));CONFIG.start.splice(0,2,...(map.start||PARTY.home.start));
+  G.mode="box";G.edit=editing;G.tool="planet";cv.style.pointerEvents="";load();
+}
+function submitMap(){
+  const S=PARTY;if(S.done)return;S.done=true;cv.style.pointerEvents="none";held=null;
+  toHost({t:"map",round:S.round,map:verified()?current():preset()});
+  $("lock").hidden=true;
+}
+function submitResult(completed){
+  const S=PARTY;if(S.done)return;S.done=true;cv.style.pointerEvents="none";drag=null;setHum(null);
+  toHost({t:"result",round:S.round,res:{completed,timeTaken:(Date.now()-S.began)/1000,stars:completed?stars.filter(s=>s.got).length:0}});
+}
+function begin(phase){
+  const S=PARTY;
+  if(!S.home)S.home={box:save.box,start:[...CONFIG.start],mode:G.mode};
+  S.phase=phase;S.done=false;S.began=Date.now();S.end=S.began+S.times[phase]*1000;show("");
+  pbar.style.display="flex";pbar.innerHTML=`<span id="clock"></span>${phase==="build"?'<span id="badge"></span><button id="lock">Lock Map</button>':""}`;
+  on("lock",()=>{
+    if(verified())return submitMap();
+    S.warn=Date.now()+3000;badge();
+  });
+}
+const table=list=>list.map((p,i)=>`<div>${i+1}. ${esc(p.name)}: <b>${p.score}</b> (+${p.gained}) <small>${esc(p.note)}</small></div>`).join("");
+function lobby(){
+  const S=PARTY,r=rules();S.phase="lobby";pbar.style.display="none";
+  const row=(k,label,val)=>`<div style="display:flex;gap:8px;align-items:center"><span style="flex:1">${label}</span>${S.isHost?`<button data-k="${k}" data-d="-1">-</button>`:""}<b>${val}</b>${S.isHost?`<button data-k="${k}" data-d="1">+</button>`:""}</div>`;
+  show(`<h2>Room ${S.code}</h2><button id="copy">Copy Room Code</button><div>${S.players.map(p=>`<div>${esc(p.name)}${p.id==="host"?" (host)":""}</div>`).join("")}</div>
+  ${r?row("rounds","Total rounds",r.rounds+(r.perPlayer?" (1 per player)":""))+row("build","Build timer",r.build+"s")+row("play","Play timer",r.play+"s"):""}
+  ${S.isHost?`<button id="per" class="${r.perPlayer?"on":""}">1 per Player</button><button id="go" ${S.players.length<2?"disabled":""}>Start Match</button>`:"<div>Connected! Waiting for the host to start.</div>"}<button id="quit">Leave party</button>`);
+  for(const b of card.querySelectorAll("[data-k]"))b.onclick=()=>{
+    const k=b.dataset.k,d=+b.dataset.d,set=S.set;
+    if(k==="rounds"){set.rounds=clamp(rules().rounds+d,1,P.maxRounds);set.perPlayer=false}
+    else set[k]=clamp(set[k]+d*P.timerStep,P.timerMin,P.timerMax);
+    sync();
+  };
+  on("per",()=>{S.set.perPlayer=!S.set.perPlayer;sync()});
+  on("copy",()=>navigator.clipboard?.writeText(S.code).then(()=>$("copy").textContent="Copied"));
+  on("go",startMatch);on("quit",()=>leave());
+}
+
+/* ----- solvability ----- */
+// Exact game physics, no rendering: a coarse sweep, then refinement around the closest misses.
+function isMapSolvable(map){
+  const{start,bodies,worm}=map,moving=bodies.some(b=>b[5]||b[4]===2),m=CONFIG.margin;
+  const aim=Math.atan2(worm[1]-start[1],worm[0]-start[0]),near=[];
+  let hit=false,shots=0;
+  const shoot=(a,v,k)=>{
+    shots++;
+    const q={x:start[0],y:start[1],vx:Math.cos(a)*v,vy:Math.sin(a)*v};let best=1e9;
+    for(let i=0;i<P.solveSteps*P.solveStride;i++){
+      if(step(q,k+i,bodies))break;
+      const d=Math.hypot(q.x-worm[0],q.y-worm[1]);
+      if(d<CONFIG.wormR){hit=true;return}
+      if(d<best)best=d;
+      if(q.x<-m||q.x>CONFIG.W+m||q.y<-m||q.y>CONFIG.H+m)break;
+    }
+    near.push({a,v,k,best});
+  };
+  for(let i=0;i<50&&!hit;i++)for(let j=0;j<6&&!hit;j++)
+    shoot(aim+i*TAU/50,CONFIG.maxSpeed*(1-j*.13),moving?(i+j)%4*240:0);
+  for(const n of near.sort((x,y)=>x.best-y.best).slice(0,5))
+    for(let i=0;i<20&&!hit&&shots<P.solveShots;i++)
+      shoot(n.a+((i%5)-2)*.025,Math.min(CONFIG.maxSpeed,n.v+((i/5|0)-1.5)*16),n.k);
+  return hit;
+}
+const signature=c=>JSON.stringify([c.start,c.bodies,c.worm]);
+function current(){
+  const b=save.box;
+  return PARTY.placed&&b.worm?{start:[...CONFIG.start],bodies:b.bodies,worm:b.worm,stars:b.stars}:null;
+}
+function verified(){
+  const S=PARTY,map=current(),c=map&&clean(map);if(!c)return false;
+  const sig=signature(c);
+  if(sig===S.proof)return true;
+  if(sig!==S.seenSig){S.seenSig=sig;S.solvable=isMapSolvable(c)}
+  return S.solvable;
+}
+function badge(){
+  const e=$("badge");if(!e)return;
+  const ok=verified(),warn=Date.now()<PARTY.warn;
+  e.textContent=warn?"Wormhole unreachable! Move planets or test-shoot to verify":ok?"✓ Verified Solvable":"⚠ Unverified / Blocked";
+  e.style.color=ok&&!warn?"#6fe08a":"#ffb347";
+}
+// Random system whose wormhole and stars lie on a surviving shot.
+function preset(){
+  const mine=[...CONFIG.start];CONFIG.start.splice(0,2,...PARTY.home.start);
+  const r=randomSystem(1+(Math.random()*3|0));
+  const map={start:[...CONFIG.start],bodies:r.bodies,worm:r.sol.worm,stars:r.sol.stars};
+  CONFIG.start.splice(0,2,...mine);return map;
+}
+function onClient(d){
+  const S=PARTY;if(!S)return;
+  if(d.t==="REJECT"){leave(true);menu(d.why)}
+  else if(d.t==="LOBBY"){S.players=S.isHost?S.players:d.players;lobby()}
+  else if(d.t==="LOBBY_SETTINGS"){S.rules=d.rules;if(S.phase==="lobby")lobby()}
+  else if(d.t==="START_BUILD"){
+    S.round=d.round;S.total=d.total;S.times=d.times;S.proof=null;S.seenSig=null;S.warn=0;S.placed=false;begin("build");
+    useMap({bodies:[],worm:null,stars:[]},true);
+  }else if(d.t==="START_PLAY"){
+    const a=d.assign[S.me];if(!a)return;
+    S.round=d.round;S.by=a.name;begin("play");useMap(clean(a.map)||DEFAULT_MAP,false);
+  }else if(d.t==="SHOW_STANDINGS"){
+    S.phase="standings";S.end=Date.now()+P.standings*1000;pbar.style.display="none";cv.style.pointerEvents="";
+    show(`<h2>Round ${d.round} / ${S.total}</h2>${table(d.board)}<div>Continuing in <span id="count">${P.standings}</span>s</div>${S.isHost?'<button id="next">Next Round</button>':""}<button id="quit">Leave party</button>`);
+    on("next",nextRound);on("quit",()=>leave());
+  }else if(d.t==="PODIUM"){
+    S.phase="podium";pbar.style.display="none";cv.style.pointerEvents="";
+    show(`<h2>Final Championship Podium</h2>${d.board.map((p,i)=>`<div style="font-size:${i<3?22-i*3:13}px">${["🥇","🥈","🥉"][i]||i+1+"."} ${esc(p.name)}: ${p.score}</div>`).join("")}<button id="again">Play Again</button><div id="status"></div><button id="quit">Leave party</button>`);
+    on("again",()=>{if(!S.isHost)return $("status").textContent="Waiting for the host to restart.";S.phase="lobby";S.players=active();roster()});
+    on("quit",()=>leave());
+  }
+}
+function leave(keepOverlay){
+  const S=PARTY;if(S){teardown();PARTY=null}
+  pbar.style.display="none";cv.style.pointerEvents="";if(!keepOverlay)show("");
+  if(S?.home){
+    save.box=S.home.box;CONFIG.start.splice(0,2,...S.home.start);
+    G.mode=$("mode").value;G.edit=G.mode==="box";load();
+  }
+  hud();
+}
+
+/* ----- hooks into the single-player game ----- */
+const baseHud=hud,baseFinish=finish;
+hud=function(){
+  baseHud();
+  const inMatch=!!PARTY?.home;
+  $("mode").hidden=inMatch;openBtn.hidden=inMatch;startBtn.hidden=!(PARTY&&PARTY.phase==="build");
+  if(inMatch)$("tools").style.display=PARTY.phase==="build"?"flex":"none";
+};
+finish=function(win){baseFinish(win);
+  if(win&&PARTY?.phase==="build"){const m=current(),c=m&&clean(m);if(c)PARTY.proof=signature(c)}if(PARTY?.phase==="play"){if(win){msg="Finished!";submitResult(true)}}};
+openBtn.onclick=()=>menu();
+addEventListener("pagehide",()=>teardown());
+</script>
+</body>
+</html>

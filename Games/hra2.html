@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Digger</title>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<style>
+:root{--bg:#171a21;--panel:#222733;--line:#384050;--text:#e8e6e1;--dim:#9aa1ae;--lamp:#ffc857}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif}
+header{display:flex;justify-content:space-between;align-items:center;padding:10px 20px;border-bottom:4px solid #5c4330}
+h1{margin:0;font:700 26px Georgia,serif;color:var(--lamp)}
+button,input,select{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:8px 12px}
+button{cursor:pointer}button:hover:enabled{border-color:var(--lamp)}button:disabled,input:disabled{opacity:.45}
+button.main{background:var(--lamp);color:#221a08;font-weight:600}
+:focus-visible{outline:2px solid var(--lamp)}
+.box{background:var(--panel);border-radius:10px;padding:16px;margin-bottom:12px}
+#lobby,#over{max-width:460px;margin:24px auto;padding:0 12px}
+.row{display:flex;gap:8px;margin:8px 0;flex-wrap:wrap;align-items:center}
+.row input{flex:1;min-width:0}
+#game{display:flex;gap:16px;justify-content:center;padding:12px;flex-wrap:wrap}
+canvas{width:min(480px,94vw,calc((100vh - 140px)*.8));aspect-ratio:4/5;border-radius:8px}
+aside{width:320px;max-width:94vw}
+.p{display:flex;justify-content:space-between;gap:8px;padding:2px 0}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:8px}
+#log{height:130px;overflow:auto;overflow-wrap:anywhere;font-size:14px}
+#status{font-weight:600;color:var(--lamp);min-height:24px}
+#err{color:#ff8a80;min-height:22px}
+dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:12px;max-width:540px}
+dialog::backdrop{background:#000a}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header><h1>Digger</h1><button id="help">Rules &amp; controls</button></header>
+
+<dialog id="rules">
+<h2>How to play</h2>
+<p><b>Controls:</b> ← ↓ → arrow keys, or <b>A</b> (left), <b>S</b> (down), <b>D</b> (right). <b>You can never move up</b>, so plan your route.</p>
+<p><b>Mining:</b> Everyone gets an identical map and digs alone, without seeing the others. One press starts mining a block; harder blocks take longer. Ore is collected the moment you mine it. No trip to the surface, unlimited inventory.</p>
+<p><b>Values:</b> dirt, stone, granite 0 · coal 10 · gold 30 · diamond 60 · artifact 120 (deepest layers).</p>
+<p><b>Replay:</b> All routes then play back together at high speed. For each ore tile:</p>
+<ul>
+<li>Only you mined it: you get its full value.</li>
+<li>Every player mined it: everyone gets +15.</li>
+<li>Two or more, but not all: conflict. The replay pauses, and the colliding players chat and vote until they all pick the same player, who loses 40 points (never below 0). The ore itself pays nothing.</li>
+</ul>
+<p>Chat is locked while mining. Most points after the last round wins.</p>
+<form method="dialog"><button class="main">Got it</button></form>
+</dialog>
+
+<main id="lobby">
+<div class="box" id="join">
+<div class="row"><input id="nick" maxlength="14" placeholder="Nickname" aria-label="Nickname"></div>
+<div class="row"><button class="main" id="create">Create room</button></div>
+<div class="row"><input id="code" maxlength="5" placeholder="Room code" aria-label="Room code"><button id="joinBtn">Join room</button></div>
+</div>
+<div class="box" id="room" hidden>
+<div class="row">Room <b id="roomId" style="font-size:24px;letter-spacing:3px"></b><button id="copy">Copy code</button></div>
+<div id="list"></div>
+<div class="row" id="cfg">
+<label>Rounds <select id="rounds"><option>2</option><option selected>3</option><option>5</option></select></label>
+<label>Mining time <select id="secs"><option value="15">15 s</option><option value="25" selected>25 s</option><option value="40">40 s</option></select></label>
+<button class="main" id="start">Start game</button>
+</div>
+<div id="wait"></div>
+<button id="leave">Leave room</button>
+</div>
+<div id="err" role="alert"></div>
+</main>
+
+<div id="game" hidden>
+<canvas id="cv" width="480" height="600"></canvas>
+<aside>
+<div id="status" aria-live="polite"></div>
+<div class="box" id="scores"></div>
+<div class="box" id="vote" hidden></div>
+<div class="box"><div id="log"></div><form class="row" id="chat"><input id="msg" maxlength="160" aria-label="Chat message"><button>Send</button></form></div>
+</aside>
+</div>
+
+<main id="over" hidden>
+<div class="box"><h2>Final leaderboard</h2><div id="board"></div></div>
+<button class="main" id="again">Start a new game</button>
+</main>
+
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const W=12,H=15,S=40,SPAWN=6,FAST=4;
+const COLORS=['#ff5d5d','#4dabf7','#69db7c','#ffd43b','#da77f2','#ff922b'];
+// 0 empty, 1 dirt, 2 stone, 3 granite, 4 coal, 5 gold, 6 diamond, 7 artifact
+const FILL=['#0d0f13','#7a5537','#737780','#454050','#6d5a48','#6d5a48','#56525e','#453d4c'];
+const GEM=[,,,,'#111','#ffcc33','#7ee8fa','#e599f7'];
+const VAL=[0,0,0,0,10,30,60,120];
+const TIME=[70,200,450,800,400,600,800,1000]; // ms
+const KEYS={ArrowLeft:[-1,0],a:[-1,0],ArrowRight:[1,0],d:[1,0],ArrowDown:[0,1],s:[0,1]};
+let peer,conn,isHost=false,me,name,players=[],view='lobby';
+let map,phase,dig,path,busy,endAt,replay,paths,conflict,lastHeard;
+let host={},held=[],tap=null;
+
+function el(tag,text,parent){const e=document.createElement(tag);e.textContent=text;parent&&parent.append(e);return e}
+function show(v){view=v;for(const i of ['lobby','game','over'])$(i).hidden=i!==v}
+function error(t){$('err').textContent=t}
+function playerRow(p,right,parent){
+  const r=el('div','',parent);r.className='p';
+  const n=el('span','',r),d=el('i','',n);d.className='dot';d.style.background=p.color;
+  n.append(p.name+(p.id===me?' (you)':''));el('span',right,r);
+}
+function drawScores(){
+  $('scores').textContent='';
+  for(const p of players)playerRow(p,p.score+' pts',$('scores'));
+}
+function drawLobby(){
+  $('list').textContent='';
+  players.forEach(p=>playerRow(p,p.id===players[0].id?'host':'',$('list')));
+  $('cfg').hidden=!isHost;
+  $('start').disabled=players.length<2;
+  $('wait').textContent=players.length<2?'Waiting for at least 2 players (max 6).':isHost?'':'Waiting for the host to start.';
+}
+
+// ---------- networking ----------
+function reset(msg){
+  const p=peer;peer=conn=null;p&&p.destroy();
+  isHost=false;players=[];phase='';host={};
+  $('join').hidden=false;$('room').hidden=true;$('create').disabled=$('joinBtn').disabled=false;
+  show('lobby');error(msg||'');
+}
+function begin(){
+  name=$('nick').value.trim().slice(0,14);
+  if(!name){error('Enter a nickname first.');return false}
+  if(!window.Peer){error('PeerJS did not load. Check your connection and reload.');return false}
+  $('create').disabled=$('joinBtn').disabled=true;error('Connecting…');return true;
+}
+function entered(code){$('join').hidden=true;$('room').hidden=false;$('roomId').textContent=code;error('');drawLobby()}
+const send=(c,m)=>{if(c&&c.open)c.send(m)};
+function broadcast(m){for(const c of Object.values(host.conns))send(c,m);handle(m)}
+const toHost=m=>isHost?onHost(me,m):send(conn,m);
+
+function createRoom(){
+  if(!begin())return;
+  const code=Array.from({length:5},()=>'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[Math.random()*32|0]).join('');
+  const p=peer=new Peer('digger-'+code);
+  p.on('open',id=>{
+    if(peer!==p)return;
+    isHost=true;me=id;host={conns:{},seen:{},stage:'lobby'};
+    players=[{id,name,color:COLORS[0],score:0}];entered(code);
+  });
+  p.on('connection',c=>{
+    c.on('data',m=>{
+      if(!m||typeof m!=='object'||peer!==p)return;
+      if(m.t==='join'){
+        const n=String(m.name||'').trim().slice(0,14);
+        const no=host.stage!=='lobby'?'That game has already started.':players.length>=6?'That room is full.':!n?'Invalid nickname.':'';
+        if(no){send(c,{t:'no',why:no});setTimeout(()=>c.close(),500);return}
+        if(host.conns[c.peer])return;
+        host.conns[c.peer]=c;host.seen[c.peer]=Date.now();
+        players.push({id:c.peer,name:n,color:COLORS.find(k=>!players.some(q=>q.color===k)),score:0});
+        broadcast({t:'lobby',players});
+      }else if(host.conns[c.peer]===c){host.seen[c.peer]=Date.now();onHost(c.peer,m)}
+    });
+    c.on('close',()=>{if(peer===p&&host.conns[c.peer]===c)drop(c.peer)});
+  });
+  p.on('disconnected',()=>{if(peer===p&&!p.destroyed)p.reconnect()});
+  p.on('error',e=>{if(peer===p&&!isHost)reset('Could not create the room ('+e.type+'). Try again.')});
+}
+function joinRoom(){
+  const code=$('code').value.trim().toUpperCase();
+  if(!/^[A-Z0-9]{5}$/.test(code))return error('Room codes are 5 letters or digits.');
+  if(!begin())return;
+  const p=peer=new Peer();
+  const timeout=setTimeout(()=>{if(peer===p&&!players.length)reset('No answer from that room. Check the code.')},12000);
+  p.on('open',id=>{
+    me=id;conn=p.connect('digger-'+code,{reliable:true});
+    conn.on('open',()=>send(conn,{t:'join',name}));
+    conn.on('data',m=>{
+      if(peer!==p)return;
+      lastHeard=Date.now();
+      if(m.t==='no')return reset(m.why);
+      if(m.t==='lobby'&&$('room').hidden){clearTimeout(timeout);players=m.players;entered(code)}
+      handle(m);
+    });
+    conn.on('close',()=>{if(peer===p)reset('The host disconnected.')});
+  });
+  p.on('error',e=>{if(peer===p)reset(e.type==='peer-unavailable'?'Room not found.':'Connection error: '+e.type)});
+}
+setInterval(()=>{ // heartbeat
+  if(!peer)return;
+  if(isHost)for(const [id,c] of Object.entries(host.conns)){
+    send(c,{t:'ping'});
+    if(Date.now()-host.seen[id]>15000)drop(id);
+  }else if(players.length){
+    send(conn,{t:'ping'});
+    if(Date.now()-lastHeard>15000)reset('Lost connection to the host.');
+  }
+},3000);
+
+// ---------- host logic ----------
+function drop(id){
+  const c=host.conns[id];if(!c)return;
+  delete host.conns[id];c.close();
+  const gone=players.find(p=>p.id===id);
+  players=players.filter(p=>p.id!==id);
+  broadcast({t:'lobby',players});
+  broadcast({t:'chat',text:gone.name+' disconnected.'});
+  if(host.stage==='mine')checkPaths();
+  if(host.stage==='vote'){
+    delete host.votes[id];
+    for(const k in host.votes)if(host.votes[k]===id)delete host.votes[k];
+    checkVotes();
+  }
+}
+function makeMap(){
+  const m=Array.from({length:H},(_,y)=>Array.from({length:W},()=>{
+    if(!y)return 0;
+    const r=Math.random(),q=Math.random(),d=y/H;
+    if(y>11&&r<.07)return 7;
+    if(y>7&&r<.13)return 6;
+    if(y>4&&r<.21)return 5;
+    if(r<.3)return 4;
+    return q<d*.35?3:q<.15+d*.6?2:1;
+  }));
+  m[H-1][Math.random()*W|0]=7;
+  return m;
+}
+function startRound(){
+  clearTimeout(host.timer);
+  host.round++;host.stage='mine';host.paths={};host.map=makeMap();
+  broadcast({t:'start',map:host.map,round:host.round,rounds:host.rounds,secs:host.secs,players});
+  host.timer=setTimeout(startReplay,host.secs*1000+6000);
+}
+// Accept only the legal prefix of a submitted route
+function clean(raw){
+  const out=[],open=new Set([SPAWN+',0']);let x=SPAWN,y=0,t=0;
+  for(const s of Array.isArray(raw)?raw.slice(0,600):[]){
+    if(!Array.isArray(s))break;
+    const [nx,ny,nt]=s;
+    if(!Number.isInteger(nx)||!Number.isInteger(ny)||!Number.isFinite(nt)||nx<0||nx>=W||ny<0||ny>=H)break;
+    if(Math.abs(nx-x)+ny-y!==1||ny<y)break;
+    const k=nx+','+ny,need=open.has(k)?0:TIME[host.map[ny][nx]]*.8;
+    if(nt-t<need||nt>host.secs*1000+500)break;
+    open.add(k);out.push([nx,ny,nt]);x=nx;y=ny;t=nt;
+  }
+  return out;
+}
+function checkPaths(){if(players.every(p=>host.paths[p.id]))startReplay()}
+function startReplay(){
+  if(host.stage!=='mine')return;
+  clearTimeout(host.timer);host.stage='replay';
+  const tiles={};let end=0;
+  for(const p of players){
+    const seen=new Set();
+    for(const [x,y,t] of host.paths[p.id]||=[]){
+      end=Math.max(end,t);const k=x+','+y;
+      if(!VAL[host.map[y][x]]||seen.has(k))continue;
+      seen.add(k);
+      const e=tiles[k]||={x,y,t:0,ids:[]};
+      e.ids.push(p.id);e.t=Math.max(e.t,t);
+    }
+  }
+  host.events=Object.values(tiles).sort((a,b)=>a.t-b.t);
+  host.clock=0;host.end=end;
+  broadcast({t:'replay',paths:host.paths});
+  advance();
+}
+function advance(){
+  host.stage='replay';
+  const e=host.events.shift(),to=e?e.t:host.end,from=host.clock;
+  host.clock=to;
+  broadcast({t:'play',from,to});
+  host.timer=setTimeout(()=>e?resolve(e):finishRound(),(to-from)/FAST+(e?0:500));
+}
+function resolve(e){
+  const ids=e.ids.filter(id=>players.some(p=>p.id===id));
+  const value=VAL[host.map[e.y][e.x]];
+  if(!ids.length)return advance();
+  if(players.length>1&&ids.length===players.length){
+    players.forEach(p=>p.score+=15);note('Shared find: everyone +15.');
+  }else if(ids.length===1){
+    const p=players.find(p=>p.id===ids[0]);p.score+=value;note(p.name+' found '+value+' pts alone.');
+  }else{
+    host.stage='vote';host.tile=e;host.voters=ids;host.votes={};
+    return checkVotes();
+  }
+  broadcast({t:'scores',players});advance();
+}
+const note=text=>broadcast({t:'chat',text});
+function checkVotes(){
+  const voters=host.voters=host.voters.filter(id=>players.some(p=>p.id===id));
+  const choice=host.votes[voters[0]];
+  if(!voters.length||(choice&&voters.every(id=>host.votes[id]===choice))){
+    const p=players.find(p=>p.id===choice);
+    if(p){p.score=Math.max(0,p.score-40);note('Verdict: '+p.name+' loses 40 points.')}
+    host.stage='replay';
+    broadcast({t:'conflict',c:null});broadcast({t:'scores',players});advance();
+  }else broadcast({t:'conflict',c:{x:host.tile.x,y:host.tile.y,voters,votes:host.votes}});
+}
+function finishRound(){
+  const last=host.round>=host.rounds;
+  host.stage='between';
+  broadcast({t:'roundEnd',last});
+  host.timer=setTimeout(()=>{
+    if(last){host.stage='over';broadcast({t:'over',players})}else startRound();
+  },4000);
+}
+function onHost(id,m){
+  if(m.t==='path'&&host.stage==='mine'&&m.round===host.round&&!host.paths[id]){
+    host.paths[id]=clean(m.path);checkPaths();
+  }else if(m.t==='vote'&&host.stage==='vote'&&host.voters.includes(id)&&players.some(p=>p.id===m.target)){
+    host.votes[id]=m.target;checkVotes();
+  }else if(m.t==='say'&&!['mine','lobby'].includes(host.stage)){
+    const p=players.find(p=>p.id===id),text=String(m.text||'').trim().slice(0,160);
+    if(p&&text)broadcast({t:'chat',who:p.name,color:p.color,text});
+  }
+}
+
+// ---------- client ----------
+function chatLock(locked){
+  $('msg').disabled=$('chat').lastElementChild.disabled=locked;
+  $('msg').placeholder=locked?'Chat locked while mining':'Negotiate here';
+}
+function handle(m){
+  if(m.players){players=m.players;drawScores();drawLobby()}
+  if(m.t==='lobby'&&m.back){phase='';show('lobby')}
+  if(m.t==='start'){
+    show('game');phase='mine';map=m.map;conflict=replay=null;
+    dig={x:SPAWN,y:0};path=[];busy=null;tap=null;held=[];
+    endAt=performance.now()+m.secs*1000;dig.start=performance.now();
+    dig.label='Round '+m.round+' of '+m.rounds;dig.round=m.round;
+    $('vote').hidden=true;$('log').textContent='';chatLock(true);
+    document.activeElement.blur();
+  }
+  if(m.t==='replay'){phase='replay';busy=null;paths=m.paths;replay={from:0,to:0,at:performance.now()};chatLock(false);$('status').textContent='Replay at '+FAST+'× speed'}
+  if(m.t==='play')replay={from:m.from,to:m.to,at:performance.now()};
+  if(m.t==='conflict'){conflict=m.c;drawVote()}
+  if(m.t==='roundEnd')$('status').textContent=m.last?'Final results coming up…':'Next round starts shortly…';
+  if(m.t==='chat'){
+    const line=el('div','',$('log'));
+    if(m.who){el('b',m.who+': ',line).style.color=m.color;line.append(m.text)}else{line.textContent=m.text;line.style.color='var(--dim)'}
+    $('log').scrollTop=1e6;
+  }
+  if(m.t==='over'){
+    phase='';show('over');$('board').textContent='';
+    [...players].sort((a,b)=>b.score-a.score).forEach((p,i,a)=>playerRow(p,'#'+(a.findIndex(q=>q.score===p.score)+1)+' · '+p.score+' pts',$('board')));
+    $('again').disabled=!isHost;$('again').textContent=isHost?'Start a new game':'Waiting for the host';
+  }
+}
+function drawVote(){
+  const v=$('vote');v.hidden=!conflict;v.textContent='';
+  if(!conflict){$('status').textContent='Replay at '+FAST+'× speed';return}
+  const who=id=>players.find(p=>p.id===id),mine=conflict.voters.includes(me);
+  $('status').textContent='Conflict over the highlighted ore';
+  el('p',mine?'Agree on who loses 40 points:':'The players below are deciding who loses 40 points.',v);
+  const row=el('div','',v);row.className='row';
+  for(const p of players){
+    const b=el('button',p.name,row);b.disabled=!mine;b.style.borderColor=p.color;
+    if(conflict.votes[me]===p.id)b.className='main';
+    b.onclick=()=>toHost({t:'vote',target:p.id});
+  }
+  for(const id of conflict.voters){const t=who(conflict.votes[id]);playerRow(who(id),t?'votes '+t.name:'deciding…',v)}
+  if(new Set(Object.values(conflict.votes)).size>1)el('p','No agreement yet. Everyone in the conflict must pick the same player.',v);
+}
+
+// ---------- mining and drawing ----------
+function step(now){
+  if(phase!=='mine')return;
+  if(now>=endAt){
+    phase='wait';busy=null;$('status').textContent='Time! Waiting for the other players…';
+    toHost({t:'path',round:dig.round,path});return;
+  }
+  $('status').textContent=dig.label+': '+Math.ceil((endAt-now)/1000)+' s left';
+  if(busy&&now-busy.at>=busy.ms){
+    dig.x=busy.x;dig.y=busy.y;map[dig.y][dig.x]=0;
+    path.push([dig.x,dig.y,Math.round(now-dig.start)]);busy=null;
+  }
+  const dir=tap||KEYS[held[held.length-1]];
+  if(!busy&&dir){
+    tap=null;
+    const x=dig.x+dir[0],y=dig.y+dir[1];
+    if(x>=0&&x<W&&y<H)busy={x,y,at:now,ms:TIME[map[y][x]]};
+  }
+}
+setInterval(()=>step(performance.now()),30);
+const g=$('cv').getContext('2d');
+function tile(x,y,t){
+  g.fillStyle=FILL[t];g.fillRect(x*S,y*S,S-1,S-1);
+  if(!GEM[t])return;
+  g.fillStyle=GEM[t];
+  for(const [dx,dy,r] of [[14,15,6],[27,24,7],[15,29,4]]){
+    g.beginPath();g.arc(x*S+dx,y*S+dy,r,0,7);g.fill();
+  }
+}
+function drill(x,y,color){
+  g.fillStyle=color;g.strokeStyle='#fff';g.lineWidth=2;
+  g.beginPath();g.moveTo(x-12,y-10);g.lineTo(x+12,y-10);g.lineTo(x,y+14);g.closePath();g.fill();g.stroke();
+}
+function frame(now){
+  requestAnimationFrame(frame);
+  if(view!=='game'||!map)return;
+  const mining=phase==='mine'||phase==='wait';
+  const t=replay?Math.min(replay.to,replay.from+(now-replay.at)*FAST):0;
+  const shown=map.map(r=>[...r]);
+  if(!mining)for(const p of players)for(const [x,y,at] of paths?.[p.id]||[])if(at<=t)shown[y][x]=0;
+  shown.forEach((r,y)=>r.forEach((v,x)=>tile(x,y,v)));
+  if(mining){
+    drill(dig.x*S+20,dig.y*S+20,players.find(p=>p.id===me).color);
+    if(busy){
+      g.fillStyle='#000';g.fillRect(busy.x*S+4,busy.y*S+31,32,6);
+      g.fillStyle='#ffc857';g.fillRect(busy.x*S+4,busy.y*S+31,32*Math.min(1,(now-busy.at)/busy.ms),6);
+    }
+    return;
+  }
+  players.forEach((p,i)=>{
+    const o=(i-(players.length-1)/2)*5;let x=SPAWN,y=0;
+    g.strokeStyle=p.color;g.lineWidth=3;g.beginPath();g.moveTo(x*S+20+o,20+o);
+    for(const [nx,ny,at] of paths?.[p.id]||[]){
+      if(at>t)break;
+      x=nx;y=ny;g.lineTo(x*S+20+o,y*S+20+o);
+    }
+    g.stroke();drill(x*S+20+o,y*S+20+o,p.color);
+  });
+  if(conflict){
+    g.strokeStyle='#fff';g.lineWidth=4+2*Math.sin(now/150);
+    g.strokeRect(conflict.x*S-2,conflict.y*S-2,S+3,S+3);
+  }
+}
+requestAnimationFrame(frame);
+
+// ---------- input ----------
+const keyName=e=>e.key.length===1?e.key.toLowerCase():e.key;
+addEventListener('keydown',e=>{
+  const k=keyName(e);
+  if(phase!=='mine'||$('rules').open||e.target.tagName==='INPUT'||!KEYS[k])return;
+  e.preventDefault();
+  if(!e.repeat){held.push(k);tap=KEYS[k]}
+});
+addEventListener('keyup',e=>held=held.filter(k=>k!==keyName(e)));
+addEventListener('blur',()=>held=[]);
+addEventListener('beforeunload',()=>peer&&peer.destroy());
+$('help').onclick=()=>{held=[];$('rules').showModal()};
+$('create').onclick=createRoom;
+$('joinBtn').onclick=joinRoom;
+$('leave').onclick=()=>reset();
+$('copy').onclick=()=>{
+  const code=$('roomId').textContent,fail=()=>prompt('Copy the room code:',code);
+  navigator.clipboard?navigator.clipboard.writeText(code).then(()=>$('copy').textContent='Copied',fail):fail();
+};
+$('start').onclick=()=>{
+  const rounds=+$('rounds').value,secs=+$('secs').value;
+  if(!isHost||players.length<2||![2,3,5].includes(rounds)||![15,25,40].includes(secs))return;
+  Object.assign(host,{rounds,secs,round:0});
+  players.forEach(p=>p.score=0);startRound();
+};
+$('again').onclick=()=>{
+  if(!isHost)return;
+  host.stage='lobby';players.forEach(p=>p.score=0);
+  broadcast({t:'lobby',players,back:true});
+};
+$('chat').onsubmit=e=>{e.preventDefault();toHost({t:'say',text:$('msg').value});$('msg').value=''};
+$('rules').showModal();
+</script>
+</body>
+</html>
